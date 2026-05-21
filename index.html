@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>粒子光球</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;overflow:hidden;font-family:'Segoe UI',sans-serif;color:#fff}
+#container{position:fixed;top:0;left:0;width:100vw;height:100vh}
+canvas{position:absolute;top:0;left:0;width:100%;height:100%}
+#video{position:fixed;bottom:16px;right:16px;width:180px;height:135px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);z-index:10;transform:scaleX(-1);opacity:0.8}
+#hud{position:fixed;top:20px;left:24px;z-index:10;pointer-events:none}
+#hud .title{font-size:12px;font-weight:300;letter-spacing:6px;text-transform:uppercase;opacity:0.35}
+#mode-label{font-size:30px;font-weight:100;margin-top:6px;opacity:0.85;transition:all 0.3s}
+#mode-desc{font-size:11px;opacity:0.25;margin-top:4px;letter-spacing:1px}
+#gesture-info{font-size:14px;opacity:0.5;margin-top:10px;letter-spacing:1px}
+#fps{position:fixed;top:20px;right:24px;font-size:11px;opacity:0.2;z-index:10}
+#hint{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:10;font-size:11px;opacity:0.2;letter-spacing:1px;text-align:center;line-height:2}
+#start-overlay{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.9);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:100;backdrop-filter:blur(30px)}
+#start-overlay h1{font-size:52px;font-weight:100;letter-spacing:16px;margin-bottom:8px}
+#start-overlay .sub{font-size:13px;opacity:0.3;margin-bottom:48px;letter-spacing:3px}
+#start-btn{padding:14px 52px;border:1px solid rgba(255,255,255,0.2);background:transparent;color:#fff;font-size:14px;letter-spacing:6px;cursor:pointer;border-radius:40px;transition:all 0.5s}
+#start-btn:hover{background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.5)}
+</style>
+</head>
+<body>
+<div id="start-overlay">
+<h1>PARTICLE ORB</h1>
+<div class="sub">3D 粒子光球 · 手势驱动</div>
+<button id="start-btn">进 入</button>
+</div>
+<div id="container"><canvas id="canvas"></canvas></div>
+<video id="video" autoplay playsinline></video>
+<div id="hud">
+<div class="title">Particle Orb</div>
+<div id="mode-label">--</div>
+<div id="mode-desc"></div>
+<div id="gesture-info"></div>
+</div>
+<div id="fps"></div>
+<div id="hint">
+✋ 张开 — 快速扩散 &nbsp;|&nbsp; ✊ 握拳 — 快速聚拢 &nbsp;|&nbsp; ✌️ 剪刀 — 切换模式 &nbsp;|&nbsp; 🤟 摇滚 — 爆发<br>
+键盘 1-0 直选模式 &nbsp;|&nbsp; 无手时: 鼠标移动/滚轮/右键切模式
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const modeLabel = document.getElementById('mode-label');
+const modeDesc = document.getElementById('mode-desc');
+const gestureInfo = document.getElementById('gesture-info');
+const fpsEl = document.getElementById('fps');
+
+let W, H;
+function resize() { W = innerWidth; H = innerHeight; canvas.width = W; canvas.height = H; }
+addEventListener('resize', resize); resize();
+
+// ── Smooth center (follows hand or mouse) ──
+const center = { x: W/2, y: H/2 };
+const centerTarget = { x: W/2, y: H/2 };
+
+// ── State ──
+let gesture = 'none';
+let useCamera = false;
+let camResult = null;
+let time = 0;
+let lastTime = 0;
+let frameCount = 0;
+let fpsVal = 0;
+let targetRadius = 110;
+let currentRadius = 110;
+let burstTimer = 0;
+let mouseDown = false;
+
+// ══════════════════════════════════════
+// MODES
+// ══════════════════════════════════════
+const MODES = [
+  { name:'星 球', desc:'3D 球体立体旋转', hues:[200,220,260], count:300, effect:'sphere' },
+  { name:'星 云', desc:'随机漫步柔和扩散', hues:[280,310,340], count:260, effect:'nebula' },
+  { name:'漩 涡', desc:'螺旋吸入深渊引力', hues:[170,200,240], count:280, effect:'vortex' },
+  { name:'脉 冲', desc:'同心波纹节奏脉动', hues:[30,45,60], count:240, effect:'pulse' },
+  { name:'螺 旋', desc:'DNA 双螺旋律动', hues:[120,160,200], count:260, effect:'helix' },
+  { name:'爆 炸', desc:'超新星爆发碎片飞散', hues:[0,30,50], count:320, effect:'explode' },
+  { name:'极 光', desc:'流动光幕飘渺幻彩', hues:[140,180,260], count:300, effect:'aurora' },
+  { name:'星 系', desc:'螺旋旋臂星河旋转', hues:[40,60,280], count:320, effect:'galaxy' },
+  { name:'烟 花', desc:'升空绽放璀璨坠落', hues:[0,30,120,300], count:340, effect:'firework' },
+  { name:'波 浪', desc:'正弦网格起伏翻涌', hues:[190,210,240], count:280, effect:'wave' }
+];
+let modeIdx = 0;
+let modeSwitchCooldown = 0;
+
+// ══════════════════════════════════════
+// PARTICLE
+// ══════════════════════════════════════
+class P {
+  constructor() { this.reset(); }
+  reset() {
+    const m = MODES[modeIdx];
+    this.hue = m.hues[Math.floor(Math.random()*m.hues.length)] + (Math.random()-0.5)*20;
+    this.sat = 70 + Math.random()*30;
+    this.light = 55 + Math.random()*25;
+    this.baseSize = 1.2 + Math.random()*2.5;
+    this.theta = Math.random()*Math.PI*2;
+    this.phi = Math.acos(2*Math.random()-1);
+    this.r = 0.85 + Math.random()*0.15;
+    this.speed = 0.3 + Math.random()*0.7;
+    this.offset = Math.random()*Math.PI*2;
+    this.wobble = 0.02 + Math.random()*0.04;
+    this.vx=0; this.vy=0; this.vz=0; this.exploded=false;
+  }
+}
+
+let particles = [];
+let bolts = [];
+
+function initParticles() {
+  particles = [];
+  for (let i=0; i<MODES[modeIdx].count; i++) particles.push(new P());
+}
+initParticles();
+
+// ══════════════════════════════════════
+// 3D PROJECT
+// ══════════════════════════════════════
+function project(x, y, z, cx, cy) {
+  const fov = 600;
+  const scale = fov / (fov + z);
+  return { x: cx + x*scale, y: cy + y*scale, scale, z };
+}
+
+// ══════════════════════════════════════
+// LIGHTNING
+// ══════════════════════════════════════
+class Bolt {
+  constructor(x1,y1,x2,y2,hue) {
+    this.segs=[]; this.life=1; this.hue=hue;
+    const dx=x2-x1, dy=y2-y1;
+    const steps=Math.max(6,Math.floor(Math.hypot(dx,dy)/18));
+    for(let i=0;i<=steps;i++){
+      const t=i/steps;
+      let px=x1+dx*t, py=y1+dy*t;
+      if(i>0&&i<steps){px+=(Math.random()-0.5)*35;py+=(Math.random()-0.5)*35;}
+      this.segs.push({x:px,y:py});
+    }
+  }
+  update(){this.life-=0.07;for(let i=1;i<this.segs.length-1;i++){this.segs[i].x+=(Math.random()-0.5)*5;this.segs[i].y+=(Math.random()-0.5)*5;}}
+  draw(c){
+    if(this.life<=0)return;
+    c.save();c.globalCompositeOperation='lighter';
+    c.strokeStyle=`hsla(${this.hue},100%,75%,${this.life})`;c.lineWidth=2;
+    c.shadowColor=`hsla(${this.hue},100%,60%,1)`;c.shadowBlur=25;
+    c.beginPath();c.moveTo(this.segs[0].x,this.segs[0].y);
+    for(let i=1;i<this.segs.length;i++) c.lineTo(this.segs[i].x,this.segs[i].y);
+    c.stroke();
+    c.strokeStyle=`hsla(${this.hue},100%,95%,${this.life*0.5})`;c.lineWidth=1;c.stroke();
+    c.restore();
+  }
+}
+
+// ══════════════════════════════════════
+// GESTURE DETECT
+// ══════════════════════════════════════
+function detectGesture(lm) {
+  const tips=[4,8,12,16,20], pips=[3,6,10,14,18];
+  const fingers = tips.map((t,i)=>{
+    if(i===0) return Math.abs(lm[t].x-lm[0].x) > Math.abs(lm[pips[i]].x-lm[0].x);
+    return lm[t].y < lm[pips[i]].y;
+  });
+  const total = fingers.filter(Boolean).length;
+  if(total>=4) return 'open';
+  if(total<=1&&!fingers[1]) return 'fist';
+  if(fingers[1]&&fingers[2]&&!fingers[3]&&!fingers[4]) return 'peace';
+  if(fingers[1]&&!fingers[2]&&!fingers[3]&&!fingers[4]) return 'point';
+  if(fingers[1]&&!fingers[2]&&!fingers[3]&&fingers[4]) return 'rock';
+  return 'open';
+}
+
+// ══════════════════════════════════════
+// EFFECT SPAWNERS
+// ══════════════════════════════════════
+function spawnSphere(ps, t, r) {
+  const ax=t*0.4, ay=t*0.3;
+  for(const p of ps){
+    let x=Math.cos(p.theta+t*p.speed*0.3)*Math.sin(p.phi)*r*p.r;
+    let y=Math.sin(p.theta+t*p.speed*0.3)*Math.sin(p.phi)*r*p.r;
+    let z=Math.cos(p.phi)*r*p.r;
+    x+=Math.sin(t*2+p.offset)*r*p.wobble;
+    y+=Math.cos(t*2.3+p.offset)*r*p.wobble;
+    const cA=Math.cos(ax),sA=Math.sin(ax),cB=Math.cos(ay),sB=Math.sin(ay);
+    let y2=y*cA-z*sA, z2=y*sA+z*cA;
+    let x2=x*cB+z2*sB; z2=-x*sB+z2*cB;
+    p._p=project(x2,y2,z2,center.x,center.y);
+  }
+}
+
+function spawnNebula(ps, t, r) {
+  for(const p of ps){
+    p.theta+=(Math.random()-0.5)*0.03;
+    p.phi+=(Math.random()-0.5)*0.02;
+    p.phi=Math.max(0.1,Math.min(Math.PI-0.1,p.phi));
+    let x=Math.cos(p.theta)*Math.sin(p.phi)*r*p.r;
+    let y=Math.sin(p.theta)*Math.sin(p.phi)*r*p.r;
+    let z=Math.cos(p.phi)*r*p.r;
+    x+=Math.sin(t+p.offset)*r*0.15;
+    y+=Math.cos(t*1.3+p.offset)*r*0.15;
+    const cB=Math.cos(t*0.15),sB=Math.sin(t*0.15);
+    let x2=x*cB+z*sB, z2=-x*sB+z*cB;
+    p._p=project(x2,y,z2,center.x,center.y);
+  }
+}
+
+function spawnVortex(ps, t, r) {
+  for(const p of ps){
+    const angle=p.theta+t*p.speed*0.8;
+    const layer=p.phi/Math.PI;
+    const layerR=r*(0.3+layer*0.7);
+    let x=Math.cos(angle)*layerR;
+    let y=(layer-0.5)*r*1.5+Math.sin(t*2+p.offset)*10;
+    let z=Math.sin(angle)*layerR;
+    const cB=Math.cos(t*0.2),sB=Math.sin(t*0.2);
+    let x2=x*cB+z*sB, z2=-x*sB+z*cB;
+    p._p=project(x2,y,z2,center.x,center.y);
+  }
+}
+
+function spawnPulse(ps, t, r) {
+  const beat=Math.sin(t*3)*0.3+1;
+  for(const p of ps){
+    const ring=p.phi/Math.PI;
+    const pulseR=r*beat*(0.4+ring*0.6);
+    const angle=p.theta+t*0.3*(1-ring*0.5);
+    let x=Math.cos(angle)*pulseR;
+    let y=(ring-0.5)*r*0.5;
+    let z=Math.sin(angle)*pulseR;
+    const cA=Math.cos(t*0.1),sA=Math.sin(t*0.1);
+    let y2=y*cA-z*sA, z2=y*sA+z*cA;
+    p._p=project(x,y2,z2,center.x,center.y);
+  }
+}
+
+function spawnHelix(ps, t, r) {
+  const half=Math.floor(ps.length/2);
+  for(let i=0;i<ps.length;i++){
+    const p=ps[i];
+    const strand=i<half?0:1;
+    const angle=p.theta+t*0.5+strand*Math.PI;
+    const y=(p.phi/Math.PI-0.5)*r*2.5;
+    const helixR=r*0.6;
+    let x=Math.cos(angle)*helixR;
+    let z=Math.sin(angle)*helixR;
+    p.hue=MODES[modeIdx].hues[strand]+(Math.random()-0.5)*10;
+    const cB=Math.cos(t*0.15),sB=Math.sin(t*0.15);
+    let x2=x*cB+z*sB, z2=-x*sB+z*cB;
+    p._p=project(x2,y,z2,center.x,center.y);
+  }
+}
+
+function spawnExplode(ps, t, r) {
+  for(const p of ps){
+    if(burstTimer>0&&!p.exploded){
+      const spd=3+Math.random()*6;
+      p.vx=(Math.random()-0.5)*spd; p.vy=(Math.random()-0.5)*spd; p.vz=(Math.random()-0.5)*spd;
+      p.exploded=true;
+    }
+    if(p.exploded){
+      p.theta+=p.vx*0.01; p.phi+=p.vy*0.01; p.r+=p.vz*0.005;
+      p.vx*=0.97;p.vy*=0.97;p.vz*=0.97;
+      p.r+=(1-p.r)*0.002;
+      p.r=Math.max(0.3,Math.min(1.5,p.r));
+    }
+    let x=Math.cos(p.theta)*Math.sin(p.phi)*r*p.r;
+    let y=Math.cos(p.phi)*r*p.r;
+    let z=Math.sin(p.theta)*Math.sin(p.phi)*r*p.r;
+    const cB=Math.cos(t*0.3),sB=Math.sin(t*0.3);
+    let x2=x*cB+z*sB, z2=-x*sB+z*cB;
+    p._p=project(x2,y,z2,center.x,center.y);
+  }
+}
+
+function spawnAurora(ps, t, r) {
+  for(const p of ps){
+    const col = p.theta / (Math.PI*2);
+    const row = p.phi / Math.PI;
+    let x = (col - 0.5) * r * 3;
+    let z = Math.cos(p.theta + t*0.3) * r * 0.4;
+    let y = (row - 0.5) * r * 2.5;
+    // flowing curtain wave
+    y += Math.sin(x*0.03 + t*1.5 + p.offset) * r * 0.3;
+    x += Math.sin(t*0.8 + p.offset) * r * 0.1;
+    z += Math.cos(y*0.02 + t*1.2) * r * 0.2;
+    const cB=Math.cos(t*0.1),sB=Math.sin(t*0.1);
+    let x2=x*cB+z*sB, z2=-x*sB+z*cB;
+    p._p=project(x2,y,z2,center.x,center.y);
+  }
+}
+
+function spawnGalaxy(ps, t, r) {
+  for(const p of ps){
+    const arm = p.offset % (Math.PI*2);
+    const dist = p.r * r;
+    const spiralAngle = arm + dist * 0.015 + t * 0.2;
+    let x = Math.cos(spiralAngle) * dist;
+    let z = Math.sin(spiralAngle) * dist;
+    let y = (Math.random()-0.5) * r * 0.15;
+    // wobble
+    x += Math.sin(t*2+p.offset)*r*0.02;
+    z += Math.cos(t*2.3+p.offset)*r*0.02;
+    const cB=Math.cos(t*0.12),sB=Math.sin(t*0.12);
+    let x2=x*cB+z*sB, z2=-x*sB+z*cB;
+    p._p=project(x2,y,z2,center.x,center.y);
+  }
+}
+
+function spawnFirework(ps, t, r) {
+  const cycle = (t * 0.4) % 1;
+  for(const p of ps){
+    const phase = (p.offset / (Math.PI*2)) % 1;
+    if(cycle < 0.3) {
+      // rise
+      const riseT = cycle / 0.3;
+      let x = Math.sin(p.offset*3)*r*0.1;
+      let y = r*1.5*(1-riseT) - r*0.5;
+      let z = Math.cos(p.offset*3)*r*0.1;
+      p._p=project(x,y,z,center.x,center.y);
+      p.exploded = false;
+    } else {
+      // explode & fall
+      if(!p.exploded) {
+        const spd=2+Math.random()*5;
+        const a1=Math.random()*Math.PI*2, a2=Math.random()*Math.PI*2;
+        p.vx=Math.cos(a1)*Math.sin(a2)*spd;
+        p.vy=Math.sin(a1)*spd;
+        p.vz=Math.cos(a1)*Math.cos(a2)*spd;
+        p.exploded=true;
+      }
+      p.theta+=p.vx*0.008;
+      p.vy-=0.02; // gravity
+      p.phi+=p.vy*0.008;
+      p.r+=p.vz*0.003;
+      p.vx*=0.99;p.vy*=0.99;p.vz*=0.99;
+      let x=Math.cos(p.theta)*r*p.r*0.5;
+      let y=p.vy*r*0.15;
+      let z=Math.sin(p.theta)*r*p.r*0.5;
+      p._p=project(x,y,z,center.x,center.y);
+    }
+  }
+}
+
+function spawnWave(ps, t, r) {
+  const cols = 20, rows = Math.ceil(ps.length / cols);
+  for(let i=0;i<ps.length;i++){
+    const p = ps[i];
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    let x = (col/cols - 0.5) * r * 3;
+    let z = (row/rows - 0.5) * r * 3;
+    let y = Math.sin(x*0.05 + t*2) * r * 0.3 + Math.cos(z*0.05 + t*1.5) * r * 0.3;
+    const cB=Math.cos(t*0.1),sB=Math.sin(t*0.1);
+    let x2=x*cB+z*sB, z2=-x*sB+z*cB;
+    p._p=project(x2,y,z2,center.x,center.y);
+  }
+}
+
+const EFFECTS = {sphere:spawnSphere,nebula:spawnNebula,vortex:spawnVortex,pulse:spawnPulse,helix:spawnHelix,explode:spawnExplode,aurora:spawnAurora,galaxy:spawnGalaxy,firework:spawnFirework,wave:spawnWave};
+
+// ══════════════════════════════════════
+// MAIN LOOP
+// ══════════════════════════════════════
+function loop(ts) {
+  requestAnimationFrame(loop);
+  time = ts * 0.001;
+  frameCount++;
+  if(ts-lastTime>=1000){ fpsVal=frameCount; fpsEl.textContent=fpsVal+' FPS'; frameCount=0; lastTime=ts; }
+
+  // ── Process camera hand data ──
+  if(useCamera && camResult && camResult.multiHandLandmarks && camResult.multiHandLandmarks.length>0) {
+    const lm = camResult.multiHandLandmarks[0];
+    // palm center = average of wrist(0) and middle finger MCP(9)
+    const palmX = (1 - (lm[0].x + lm[9].x) / 2) * W;
+    const palmY = ((lm[0].y + lm[9].y) / 2) * H;
+    centerTarget.x = palmX;
+    centerTarget.y = palmY;
+    gesture = detectGesture(lm);
+  } else if(!useCamera) {
+    // mouse fallback
+    gesture = mouseDown ? 'fist' : 'open';
+  }
+
+  // ── Gesture → actions ──
+  const labels = { open:'✋ 扩散', fist:'✊ 聚拢', peace:'✌️ 切换', point:'👆 追踪', rock:'⚡ 爆发', none:'--' };
+  gestureInfo.textContent = useCamera ? (labels[gesture]||'--') : '鼠标模式';
+
+  if(gesture==='open')  targetRadius = Math.min(220, targetRadius + 2.5);
+  if(gesture==='fist')  targetRadius = Math.max(30,  targetRadius - 2.5);
+  if(gesture==='rock') {
+    burstTimer = 0.6;
+    for(const p of particles) p.exploded = false;
+    // lightning from center
+    if(Math.random()<0.35 && camResult && camResult.multiHandLandmarks && camResult.multiHandLandmarks[0]) {
+      const lm=camResult.multiHandLandmarks[0];
+      const ix=(1-lm[8].x)*W, iy=lm[8].y*H;
+      const px=(1-lm[20].x)*W, py=lm[20].y*H;
+      bolts.push(new Bolt(ix,iy,px,py,MODES[modeIdx].hues[0]+Math.random()*40));
+    }
+  }
+  if(gesture==='peace' && modeSwitchCooldown<=0) {
+    modeIdx = (modeIdx+1) % MODES.length;
+    initParticles();
+    modeSwitchCooldown = 1.5;
+  }
+  if(modeSwitchCooldown>0) modeSwitchCooldown -= 0.016;
+
+  // ── Smooth center interpolation ──
+  center.x += (centerTarget.x - center.x) * 0.15;
+  center.y += (centerTarget.y - center.y) * 0.15;
+  currentRadius += (targetRadius - currentRadius) * 0.12;
+  if(burstTimer>0) burstTimer -= 0.016;
+
+  // ── Clear ──
+  ctx.fillStyle = 'rgba(0,0,0,0.12)';
+  ctx.fillRect(0, 0, W, H);
+
+  // ── Ambient glow behind sphere ──
+  const m = MODES[modeIdx];
+  const bg = ctx.createRadialGradient(center.x, center.y, 0, center.x, center.y, currentRadius*2.5);
+  bg.addColorStop(0, `hsla(${m.hues[0]},70%,15%,0.04)`);
+  bg.addColorStop(1, 'transparent');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // ── Run effect ──
+  (EFFECTS[m.effect]||spawnSphere)(particles, time, currentRadius);
+
+  // ── Sort by z ──
+  particles.sort((a,b) => (b._p?.z||0) - (a._p?.z||0));
+
+  // ── Draw particles ──
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for(const p of particles) {
+    if(!p._p) continue;
+    const {x,y,scale} = p._p;
+    const depth = Math.max(0.2, scale);
+    const size = p.baseSize * depth * (burstTimer>0 ? 1.4 : 1);
+    const alpha = depth * 0.85;
+    // outer glow
+    const g = ctx.createRadialGradient(x,y,0,x,y,size*4);
+    g.addColorStop(0, `hsla(${p.hue},${p.sat}%,${p.light}%,${alpha})`);
+    g.addColorStop(0.3, `hsla(${p.hue},${p.sat}%,${p.light}%,${alpha*0.3})`);
+    g.addColorStop(1, `hsla(${p.hue},${p.sat}%,${p.light}%,0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x,y,size*4,0,Math.PI*2); ctx.fill();
+    // bright core
+    ctx.fillStyle = `hsla(${p.hue},100%,90%,${alpha})`;
+    ctx.beginPath(); ctx.arc(x,y,size*0.5,0,Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+
+  // ── Bolts ──
+  bolts = bolts.filter(b=>{b.update();b.draw(ctx);return b.life>0;});
+
+  // ── HUD ──
+  modeLabel.textContent = m.name;
+  modeDesc.textContent = m.desc;
+
+}
+
+// ══════════════════════════════════════
+// MOUSE FALLBACK
+// ══════════════════════════════════════
+document.addEventListener('mousemove', e => {
+  if(!useCamera) { centerTarget.x=e.clientX; centerTarget.y=e.clientY; }
+});
+document.addEventListener('mousedown', e => {
+  if(!useCamera) {
+    if(e.button===0) mouseDown=true;
+    if(e.button===2) { modeIdx=(modeIdx+1)%MODES.length; initParticles(); }
+  }
+});
+document.addEventListener('mouseup', ()=> mouseDown=false);
+document.addEventListener('contextmenu', e=>e.preventDefault());
+document.addEventListener('wheel', e => { targetRadius=Math.max(30,Math.min(250,targetRadius-e.deltaY*0.3)); });
+document.addEventListener('keydown', e => {
+  const k=parseInt(e.key);
+  if(k>=1&&k<=9){ modeIdx=k-1; initParticles(); }
+  if(e.key==='0'){ modeIdx=9; initParticles(); }
+});
+
+// ══════════════════════════════════════
+// MEDIAPIPE
+// ══════════════════════════════════════
+async function initHands() {
+  const hands = new window.Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`
+  });
+  hands.setOptions({ maxNumHands:1, modelComplexity:1, minDetectionConfidence:0.7, minTrackingConfidence:0.6 });
+  hands.onResults(r => { camResult = r; });
+  await hands.initialize();
+  const video = document.getElementById('video');
+  const stream = await navigator.mediaDevices.getUserMedia({ video:{width:640,height:480,facingMode:'user'} });
+  video.srcObject = stream;
+  new window.Camera(video, { onFrame:async()=>{ await hands.send({image:video}); }, width:640, height:480 }).start();
+}
+
+// ══════════════════════════════════════
+// START
+// ══════════════════════════════════════
+document.getElementById('start-btn').addEventListener('click', async () => {
+  const overlay = document.getElementById('start-overlay');
+  overlay.style.opacity='0'; overlay.style.transition='opacity 0.8s';
+  setTimeout(()=>overlay.style.display='none', 800);
+  try {
+    await initHands();
+    useCamera = true;
+    gestureInfo.textContent = '摄像头已就绪';
+  } catch(e) {
+    console.warn('No camera:', e);
+    useCamera = false;
+    gestureInfo.textContent = '鼠标模式 (无摄像头)';
+  }
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>
